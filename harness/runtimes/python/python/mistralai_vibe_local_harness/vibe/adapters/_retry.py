@@ -74,7 +74,9 @@ async def call_with_retries[T](
     a retry whose wait would end after the budget is not made. The wait checked
     is the one the provider asked for, before the delay cap shortens it, since
     an attempt the provider said would fail is not worth making early. A budget
-    of zero disables retries.
+    of zero disables retries. The clock starts at the first retryable failure,
+    so the time the first attempt spent streaming does not consume the budget:
+    a long stream that fails is retried like a short one, however long it ran.
 
     A stall gets one retry of its own (``should_retry_stall``), and a nonzero
     budget does not bound it: a stall is noticed only after a limit of the stream
@@ -89,7 +91,7 @@ async def call_with_retries[T](
     attempt the provider accepted adds the usage it reported; one that reported
     none adds nothing and is logged.
     """
-    started = time.monotonic()
+    retry_started: float | None = None
     retry_attempt = 0
     stall_retries = 0
     unusable_tool_call_retries = 0
@@ -124,7 +126,14 @@ async def call_with_retries[T](
                 now=datetime.now(UTC),
                 jitter_s=random.uniform(0, _MAX_RETRY_JITTER_S),
             )
-            budget_spent = time.monotonic() - started + wait_s > max_elapsed_time_s
+            if retry_started is None:
+                # The first failure opens the budget: the first attempt's own
+                # runtime, however long it streamed before failing, does not
+                # count against the retries that follow it.
+                retry_started = time.monotonic()
+            budget_spent = (
+                time.monotonic() - retry_started + wait_s > max_elapsed_time_s
+            )
             stall_exempt = failure.stalled and max_elapsed_time_s > 0
             if budget_spent and not stall_exempt:
                 raise
